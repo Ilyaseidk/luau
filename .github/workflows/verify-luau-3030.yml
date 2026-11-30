@@ -1,0 +1,35 @@
+name: Verify Luau issue 3030
+
+on:
+  push:
+    branches:
+      - verify-luau-3030-golden
+
+permissions:
+  contents: read
+
+jobs:
+  golden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Confirm the golden test fails with the original diagnostic
+        run: |
+          git restore --source=HEAD~2 -- Analysis/src/TypeChecker2.cpp
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DLUAU_BUILD_TESTS=OFF
+          cmake --build build --parallel 3 --target Luau.Repl.CLI Luau.Analyze.CLI
+          if python3 -m tools.golden --luau ./build/luau --luau-analyze ./build/luau-analyze analysis/user-defined-type-functions/negation > golden-baseline.log 2>&1; then
+            cat golden-baseline.log
+            exit 1
+          fi
+          cat golden-baseline.log
+          grep -F 'cannot be' golden-baseline.log
+      - name: Check the fixed diagnostic
+        run: |
+          git restore --source=HEAD -- Analysis/src/TypeChecker2.cpp
+          cmake --build build --parallel 3 --target Luau.Repl.CLI Luau.Analyze.CLI
+          python3 -m tools.golden --luau ./build/luau --luau-analyze ./build/luau-analyze analysis/user-defined-type-functions
