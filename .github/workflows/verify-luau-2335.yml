@@ -1,0 +1,61 @@
+name: Verify Luau issue 2335
+
+on:
+  push:
+    branches:
+      - verify-luau-2335-msvc-1450
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install MSVC 14.50
+        shell: pwsh
+        run: |
+          $installer = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer'
+          $vsPath = & "$installer\vswhere.exe" -version '[18.0,19.0)' -latest -products '*' -property installationPath
+          if (-not $vsPath) { throw 'Visual Studio 2026 is required' }
+          $toolset = Join-Path $vsPath 'VC\Tools\MSVC\14.50.35717'
+          if (-not (Test-Path -LiteralPath $toolset)) {
+            $installerArgs = 'modify --installPath "' + $vsPath + '" --add Microsoft.VisualStudio.Component.VC.14.50.18.0.x86.x64 --quiet --norestart'
+            $setup = Start-Process -FilePath "$installer\setup.exe" -ArgumentList $installerArgs -WindowStyle Hidden -Wait -PassThru
+            if ($setup.ExitCode -notin 0, 3010) { throw "Visual Studio Installer exited $($setup.ExitCode)" }
+          }
+          if (-not (Test-Path -LiteralPath $toolset)) { throw "Missing exact toolset: $toolset" }
+          (Get-Item -LiteralPath "$toolset\bin\Hostx64\x64\cl.exe").VersionInfo.FileVersion
+      - name: Test the original and proposed include orders
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G 'Visual Studio 18 2026' -A 'x64,version=10.0.26100.0' -T 'version=14.50.35717'
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configuration failed' }
+
+          $PSNativeCommandUseErrorActionPreference = $false
+          $baseline = cmake --build build --target Luau.VM --config RelWithDebInfo -j 2 2>&1
+          $baselineExit = $LASTEXITCODE
+          $baseline | Write-Output
+          if ($baselineExit -eq 0) {
+            'The unmodified VM builds with the selected compiler and SDK.'
+            return
+          }
+          if (($baseline -join "`n") -notmatch 'C2894' -or ($baseline -join "`n") -notmatch 'lperf\.cpp') {
+            throw 'The baseline failed for a different reason'
+          }
+
+          $path = 'VM/src/lperf.cpp'
+          $source = (Get-Content -Raw -LiteralPath $path) -replace '\r\n', "`n"
+          $oldInclude = '#include "lua.h"' + "`n`n"
+          $windowsEnd = '#include <windows.h>' + "`n#endif"
+          if (-not $source.Contains($oldInclude) -or -not $source.Contains($windowsEnd)) { throw 'Unexpected include layout' }
+          $source.Replace($oldInclude, '').Replace($windowsEnd, $windowsEnd + "`n`n" + '#include "lua.h"') |
+            Set-Content -LiteralPath $path -NoNewline
+          git diff --check
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid temporary patch' }
+          cmake --build build --target Luau.VM --config RelWithDebInfo -j 2
+          if ($LASTEXITCODE -ne 0) { throw 'The proposed include order still fails' }
